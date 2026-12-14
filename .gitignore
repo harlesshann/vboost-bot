@@ -1,0 +1,16 @@
+# Virtual environment
+.venv/
+venv/
+
+# Chrome profile & login sessions (JANGAN pernah di-push)
+chrome_profile/
+
+# Bukti screenshot & log debug lokal
+proofs/
+debug_logs/
+
+# Python cache & environment
+__pycache__/
+*.py[cod]
+*.log
+.env
