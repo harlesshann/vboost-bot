@@ -573,6 +573,7 @@ def click_and_capture_new_tab(
     context: BrowserContext,
     btn: Locator,
     timeout_ms: int = 7500,
+    wait_dom: bool = True,
 ) -> Optional[Page]:
     """
     Klik tombol yang membuka tab baru sambil memompa event loop Playwright sync API
@@ -626,19 +627,20 @@ def click_and_capture_new_tab(
         pass
 
     if opened is not None:
-        url_deadline = time.time() + 8.0
+        url_deadline = time.time() + (8.0 if wait_dom else 1.8)
         while time.time() < url_deadline:
             try:
                 u = (opened.url or "").lower()
                 if u and u != "about:blank" and not u.startswith("chrome://"):
                     break
-                vb_page.wait_for_timeout(150)
+                opened.wait_for_timeout(150)
             except Exception:
                 break
-        try:
-            opened.wait_for_load_state("domcontentloaded", timeout=18000)
-        except PlaywrightTimeoutError:
-            pass
+        if wait_dom:
+            try:
+                opened.wait_for_load_state("domcontentloaded", timeout=18000)
+            except PlaywrightTimeoutError:
+                pass
     return opened
 
 
@@ -1316,7 +1318,9 @@ def pick_and_start_task_from_list(
                                 t_txt = "Open"
                             parsed_s = _extract_watch_seconds(t_txt, default=watch_secs or 15)
                             log(f"Klik '{t_txt}' di kartu In progress untuk memulai timer View ({parsed_s}s)...")
-                            opened_tab = click_and_capture_new_tab(vb_page, context, open_timed_btn, timeout_ms=7500)
+                            opened_tab = click_and_capture_new_tab(
+                                vb_page, context, open_timed_btn, timeout_ms=7500, wait_dom=False
+                            )
                             if opened_tab is not None:
                                 break
                             # Jika sudah masuk 'Crediting payout...' berarti tab sebenarnya sudah jalan
@@ -1521,7 +1525,9 @@ def _open_target_from_detail_page(
 
     log(f"Membuka link target ({platform}/{classified})...")
     url_before = vb_page.url
-    target_page = click_and_capture_new_tab(vb_page, context, open_el, timeout_ms=8000)
+    target_page = click_and_capture_new_tab(
+        vb_page, context, open_el, timeout_ms=8000, wait_dom=(classified != "view")
+    )
     if not target_page and is_target_url(vb_page.url) and vb_page.url != url_before:
         target_page = vb_page
 
@@ -2782,6 +2788,40 @@ def is_yandex_unavailable(page: Page) -> bool:
         return False
 
 
+def _sync_vboost_hidden(vb_page: Optional[Page], is_hidden: bool) -> None:
+    """
+    Sinkronisasi state document.hidden / visibilityState pada tab VBoost saat Playwright CDP terhubung:
+    Playwright CDP mempertahankan document.hidden=false pada tab background Chrome sehingga timer
+    heartbeat VBoost (yang hanya mengirim heartbeat saat document.hidden===true) macet di 0/Ns.
+    - Saat pindah ke tab target asli (Instagram/YouTube/VK/OK/Dzen): set hidden=true + event visibilitychange.
+    - Saat menutup tab target & kembali ke VBoost: hapus override (kembalikan getter native) + event visibilitychange/focus.
+    """
+    if vb_page is None:
+        return
+    try:
+        if vb_page.is_closed():
+            return
+        if is_hidden:
+            vb_page.evaluate(
+                """() => {
+                    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+                    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+                    document.dispatchEvent(new Event('visibilitychange'));
+                }"""
+            )
+        else:
+            vb_page.evaluate(
+                """() => {
+                    try { delete document.hidden; } catch {}
+                    try { delete document.visibilityState; } catch {}
+                    document.dispatchEvent(new Event('visibilitychange'));
+                    window.dispatchEvent(new Event('focus'));
+                }"""
+            )
+    except Exception:
+        pass
+
+
 def _is_crediting_payout(vb_page: Page) -> bool:
     """Cek apakah VBoost sedang menampilkan 'Crediting payout...' pada kartu tugas Watch."""
     try:
@@ -2855,46 +2895,53 @@ def complete_yandex_dzen_read(dzen_page: Page, vb_page: Optional[Page] = None) -
     last_prog = -1
     checked_vb_focus = False
 
-    while (time.time() - read_start) < max_wait:
-        if is_yandex_captcha(dzen_page):
-            return ("captcha_required", None)
-        try:
-            dzen_page.evaluate("window.scrollBy({ top: 360, behavior: 'smooth' })")
-        except Exception:
-            pass
-        interruptible_sleep(2.0)
+    if vb_page is not None and timed_secs > 0:
+        _sync_vboost_hidden(vb_page, True)
 
+    try:
+        while (time.time() - read_start) < max_wait:
+            if is_yandex_captcha(dzen_page):
+                return ("captcha_required", None)
+            try:
+                dzen_page.evaluate("window.scrollBy({ top: 360, behavior: 'smooth' })")
+            except Exception:
+                pass
+            interruptible_sleep(2.0)
+
+            if vb_page is not None and timed_secs > 0:
+                cur_s, tot_s, has_file = _read_vboost_timer_progress(vb_page)
+                if has_file:
+                    log("Form upload screenshot VBoost sudah terbuka setelah Timed view selesai.")
+                    break
+                if tot_s > 0 and cur_s >= tot_s:
+                    log(f"Timer Timed view selesai ({cur_s}/{tot_s}s).")
+                    break
+                if cur_s > last_prog:
+                    last_prog = cur_s
+                if not checked_vb_focus and (time.time() - read_start) >= 12.0 and cur_s < 4:
+                    checked_vb_focus = True
+                    _sync_vboost_hidden(vb_page, False)
+                    bring_to_front(vb_page)
+                    interruptible_sleep(3.0)
+                    cur2, tot2, has_file2 = _read_vboost_timer_progress(vb_page)
+                    if has_file2 or (tot2 > 0 and cur2 >= tot2):
+                        break
+                    if cur2 > cur_s + 1:
+                        log(f"Timer VBoost berjalan saat tab fokus ({cur2}/{tot2}s) — menunggu hingga selesai...")
+                        while (time.time() - read_start) < max_wait:
+                            interruptible_sleep(2.0)
+                            c3, t3, hf3 = _read_vboost_timer_progress(vb_page)
+                            if hf3 or (t3 > 0 and c3 >= t3) or c3 == -1:
+                                break
+                        break
+                    bring_to_front(dzen_page)
+                    _sync_vboost_hidden(vb_page, True)
+            else:
+                if (time.time() - read_start) >= target_secs:
+                    break
+    finally:
         if vb_page is not None and timed_secs > 0:
-            cur_s, tot_s, has_file = _read_vboost_timer_progress(vb_page)
-            if has_file:
-                log("Form upload screenshot VBoost sudah terbuka setelah Timed view selesai.")
-                break
-            if tot_s > 0 and cur_s >= tot_s:
-                log(f"Timer Timed view selesai ({cur_s}/{tot_s}s).")
-                break
-            if cur_s > last_prog:
-                last_prog = cur_s
-            # Jika setelah 10 detik di Dzen timer VBoost macet (throttled oleh Chrome di background),
-            # coba aktifkan sebentar tab VBoost untuk mengecek apakah timer berjalan saat tab VBoost fokus.
-            if not checked_vb_focus and (time.time() - read_start) >= 10.0 and cur_s < 5:
-                checked_vb_focus = True
-                bring_to_front(vb_page)
-                interruptible_sleep(3.5)
-                cur2, tot2, has_file2 = _read_vboost_timer_progress(vb_page)
-                if has_file2 or (tot2 > 0 and cur2 >= tot2):
-                    break
-                if cur2 > cur_s + 1:
-                    log(f"Timer VBoost berjalan saat tab fokus ({cur2}/{tot2}s) — menunggu hingga selesai...")
-                    while (time.time() - read_start) < max_wait:
-                        interruptible_sleep(2.0)
-                        c3, t3, hf3 = _read_vboost_timer_progress(vb_page)
-                        if hf3 or (t3 > 0 and c3 >= t3) or c3 == -1:
-                            break
-                    break
-                bring_to_front(dzen_page)
-        else:
-            if (time.time() - read_start) >= target_secs:
-                break
+            _sync_vboost_hidden(vb_page, False)
 
     bring_to_front(dzen_page)
     proof = capture_proof_screenshot(dzen_page, "yandex", "dzen_read")
@@ -3121,151 +3168,157 @@ def _get_in_progress_count(vb_page: Page) -> int:
     return 0
 
 
+def _has_view_verified_toast(vb_txt_lower: str) -> bool:
+    """Deteksi notifikasi sukses VBoost seperti 'Task verified and credited to your balance!'."""
+    return any(
+        kw in vb_txt_lower
+        for kw in (
+            "verified and credited",
+            "credited to your balance",
+            "task verified",
+            "payout credited",
+            "задание проверено",
+            "начислено на баланс",
+        )
+    )
+
+
 def watch_view_task(
     vb_page: Page,
     target_page: Page,
     duration_seconds: int,
     active_network: str,
+    browser: Optional[Browser] = None,
+    context: Optional[BrowserContext] = None,
+    keep_tabs: bool = False,
 ) -> tuple[str, Optional[Path]]:
     """
-    Menjalankan tugas '👁 View · Ns' (tombol 'Watch' -> 'Open (Ns) ↗') di YouTube / Instagram / VK / OK.ru:
-    1. Tetap fokus di tab target selama duration_seconds + 3 detik agar VBoost (hidden) menghitung timer penuh.
-    2. Pantau progres tiap 3.5 detik tanpa mencuri fokus; otomatis re-focus jika status 'Paused'.
-    3. Setelah durasi selesai, kembali ke VBoost dan tunggu hingga 4.5 detik agar payout otomatis tercatat.
+    Alur sederhana & akurat untuk tugas 'View · Ns' (klik Watch -> Open -> tunggu N detik -> tutup tab -> cek notif):
+    1. Fokus penuh ke tab target tanpa menyentuh/polling tab VBoost selama N detik (+2 dtk buffer).
+    2. Begitu durasi selesai, LANGSUNG tutup tab target (sama seperti manual) agar fokus kembali otomatis ke VBoost.
+    3. Cek notifikasi 'Task verified and credited to your balance!' / 'Crediting payout...' / kartu In progress berkurang.
+    4. Jika timer baru terisi sebagian (misal 7/10s), otomatis klik 'Open again ↗' sekali lagi untuk sisa detiknya lalu tutup tab.
     """
     in_progress_before = _get_in_progress_count(vb_page)
     same_tab = target_page == vb_page
-    if not same_tab:
-        bring_to_front(target_page)
+
+    def _watch_and_close(tab: Page, wait_s: int, is_same: bool) -> bool:
+        """Tetap di tab target selama wait_s detik sambil menyinkronkan visibilityState VBoost, lalu tutup tabnya."""
+        if not is_same:
+            bring_to_front(tab)
+            if "youtube.com" in (tab.url or "").lower() or "youtu.be" in (tab.url or "").lower():
+                try:
+                    tab.evaluate(
+                        """() => {
+                            const v = document.querySelector('video');
+                            if (v && v.paused) { v.muted = true; v.play().catch(() => {}); }
+                        }"""
+                    )
+                except Exception:
+                    pass
+        # Beri jeda 0.4 dtk agar request { opened: true } di VBoost selesai, lalu sinkronkan hidden=true
+        interruptible_sleep(0.4)
+        _sync_vboost_hidden(vb_page, True)
         try:
-            target_page.wait_for_load_state("domcontentloaded", timeout=15000)
-        except PlaywrightTimeoutError:
-            pass
-        if check_and_retry_network_error(target_page, active_network):
-            return ("network_error", None)
-        if "youtube.com" in target_page.url.lower() or "youtu.be" in target_page.url.lower():
+            log(f"Menonton tab {active_network} selama {wait_s} detik (target tugas {duration_seconds}s)...")
+            interruptible_sleep(wait_s)
+        finally:
+            if not is_same and not keep_tabs:
+                log(f"Durasi {wait_s} detik selesai -> menutup tab {active_network} dan kembali ke VBoost...")
+                force_close_page(tab, browser=browser)
+            bring_to_front(vb_page)
+            _sync_vboost_hidden(vb_page, False)
+        return True
+
+    def _check_vboost_verified(timeout_s: float = 6.5) -> str:
+        """
+        Cek hasil di VBoost setelah tab target ditutup:
+        Return: 'completed' | 'need_proof' | 'partial' | 'stuck'
+        """
+        settle_deadline = time.time() + timeout_s
+        saw_crediting = False
+        while time.time() < settle_deadline:
             try:
-                target_page.evaluate(
-                    """() => {
-                        const v = document.querySelector('video');
-                        if (v && v.paused) { v.muted = true; v.play().catch(() => {}); }
-                    }"""
-                )
+                if vb_page.locator("input[type='file']").count() > 0:
+                    return "need_proof"
+                vb_txt_now = (vb_page.evaluate("() => (document.body.innerText || '').slice(0, 2600)") or "").lower()
+                cur_in_prog = _get_in_progress_count(vb_page)
+                if _has_view_verified_toast(vb_txt_now):
+                    log("Notifikasi VBoost terdeteksi: 'Task verified and credited to your balance!' -> lanjut tugas berikutnya.")
+                    return "completed"
+                if "crediting payout" in vb_txt_now or "начисление" in vb_txt_now:
+                    if not saw_crediting:
+                        saw_crediting = True
+                        log("VBoost sedang 'Crediting payout...' -> menunggu saldo masuk...")
+                    settle_deadline = max(settle_deadline, time.time() + 3.0)
+                    vb_page.wait_for_timeout(450)
+                    continue
+                if "in progress" not in vb_txt_now or (in_progress_before > 0 and cur_in_prog < in_progress_before):
+                    log("Tugas View selesai dan dikreditkan otomatis oleh VBoost.")
+                    return "completed"
             except Exception:
                 pass
+            claim_btn = find_clickable_by_patterns(vb_page, SELECTORS["watch_claim_btn"], timeout_ms=350, min_x=250.0)
+            if claim_btn:
+                txt = " ".join((claim_btn.inner_text(timeout=200) or "").split())
+                log(f"Klik '{txt or 'Claim'}' setelah selesai menonton...")
+                safe_click(claim_btn, timeout_ms=6000)
+                page_delay()
+                return "completed"
+            try:
+                vb_page.wait_for_timeout(450)
+            except Exception:
+                interruptible_sleep(0.45)
 
-    wait_total = max(5, duration_seconds)
-    max_wait = float(max(wait_total * 3.0 + 12, 38))
-    start_t = time.time()
-    last_cur_s = -1
-    last_timer_sum = _read_vboost_timer_sum(vb_page)
-    last_progress_at = start_t
-    log(f"Menonton target tugas View selama {wait_total} detik (tetap di tab target sampai timer 100%)...")
+        if saw_crediting:
+            log("Tugas View masuk tahap 'Crediting payout...' -> dianggap selesai.")
+            return "completed"
 
-    while (time.time() - start_t) < max_wait:
-        interruptible_sleep(2.5)
-        elapsed_real = time.time() - start_t
-        cur_s, tot_s, has_file = _read_vboost_timer_progress(vb_page)
-        cur_sum = _read_vboost_timer_sum(vb_page)
+        cur_end, tot_end, has_file = _read_vboost_timer_progress(vb_page)
         if has_file:
-            break
-        if cur_s > last_cur_s or (cur_sum > last_timer_sum and cur_sum >= 0):
-            if cur_s > last_cur_s:
-                last_cur_s = cur_s
-            if cur_sum > last_timer_sum:
-                last_timer_sum = cur_sum
-            last_progress_at = time.time()
-        try:
-            vb_state = vb_page.evaluate(
-                "() => ({ vis: document.visibilityState, txt: (document.body.innerText || '').slice(0, 2200) })"
-            )
-            low_txt = (vb_state.get("txt") or "").lower()
-            cur_in_prog = _get_in_progress_count(vb_page)
-            if "crediting payout" in low_txt or "payout credited" in low_txt:
-                log(f"VBoost menampilkan 'Crediting payout...' ({int(elapsed_real)}s) -> menunggu kredit selesai...")
-                break
-            if (
-                ("in progress" not in low_txt or (in_progress_before > 0 and cur_in_prog < in_progress_before))
-                and elapsed_real >= max(4.0, wait_total * 0.5)
-            ):
-                log(f"Kartu 'In progress' View selesai ({int(elapsed_real)}s, payout otomatis tercatat).")
-                bring_to_front(vb_page)
-                return ("watch_completed", None)
-            if "paused" in low_txt and cur_s <= 0 and not same_tab and not target_page.is_closed():
-                bring_to_front(target_page)
-            if cur_s >= 0 and tot_s > 0:
-                log(f"  [View] Timer VBoost: {cur_s}/{tot_s}s (vis={vb_state.get('vis')}, real={int(elapsed_real)}s)")
-        except Exception:
-            pass
-        if tot_s > 0 and cur_s >= tot_s:
-            interruptible_sleep(2.0)
-            break
-        # Jangan pernah memotong timer yang sedang berjalan (misal 7/10s)!
-        # Hanya berhenti lebih awal jika timer sama sekali tidak bergerak selama >= 14 detik.
-        stalled_for = time.time() - last_progress_at
-        if cur_s <= 0 and elapsed_real >= max(13.0, wait_total + 3):
-            break
-        if cur_s > 0 and stalled_for >= 14.0:
-            break
-        if cur_s == -1 and elapsed_real >= (wait_total + 4):
-            break
+            return "need_proof"
+        if tot_end > 0 and 0 < cur_end < tot_end:
+            return "partial"
+        if vb_page.get_by_text(re.compile(r"open\s*\(\d+\s*s\)|open\s+again|paused\s*[—\-]\s*stay", re.IGNORECASE)).first.is_visible(timeout=200):
+            return "stuck"
+        return "completed"
 
-    proof: Optional[Path] = None
-    bring_to_front(vb_page)
+    # Langkah 1: Tunggu penuh sesuai durasi tugas (+2 detik buffer), lalu tutup tab target
+    wait_first = max(5, duration_seconds) + 2
+    _watch_and_close(target_page, wait_first, same_tab)
+    outcome = _check_vboost_verified(timeout_s=6.5)
 
-    # Beri waktu hingga 7.5 detik setelah kembali ke tab VBoost agar 'Crediting payout...' & API selesai
-    settle_deadline = time.time() + 7.5
-    saw_crediting = False
-    while time.time() < settle_deadline:
-        if vb_page.locator("input[type='file']").count() > 0:
-            break
-        try:
-            vb_txt_now = (vb_page.evaluate("() => (document.body.innerText || '').slice(0, 2200)") or "").lower()
-            cur_in_prog = _get_in_progress_count(vb_page)
-            if "crediting payout" in vb_txt_now or "payout credited" in vb_txt_now:
-                if not saw_crediting:
-                    saw_crediting = True
-                    log("VBoost sedang 'Crediting payout...' -> menunggu saldo masuk...")
-                settle_deadline = max(settle_deadline, time.time() + 3.0)
-                vb_page.wait_for_timeout(500)
-                continue
-            if "in progress" not in vb_txt_now or (in_progress_before > 0 and cur_in_prog < in_progress_before):
-                log("Tugas View selesai dan dikreditkan otomatis oleh VBoost.")
-                return ("watch_completed", None)
-        except Exception:
-            pass
-        claim_btn = find_clickable_by_patterns(vb_page, SELECTORS["watch_claim_btn"], timeout_ms=400, min_x=250.0)
-        if claim_btn:
-            txt = " ".join((claim_btn.inner_text(timeout=200) or "").split())
-            log(f"Klik '{txt or 'Claim'}' setelah selesai menonton...")
-            safe_click(claim_btn, timeout_ms=6000)
-            page_delay()
-            return ("watch_completed", None)
-        if not saw_crediting and (time.time() + 3.5) < settle_deadline:
-            pass
-        try:
-            vb_page.wait_for_timeout(500)
-        except Exception:
-            interruptible_sleep(0.5)
+    # Langkah 2 (opsional): Jika timer terhenti sebagian (misal 7/10s), klik 'Open again ↗' sekali lagi untuk sisa detiknya
+    if outcome == "partial" and context is not None:
+        cur_p, tot_p, _ = _read_vboost_timer_progress(vb_page)
+        rem_s = max(3, tot_p - cur_p) + 2
+        log(f"Timer baru mencapai {cur_p}/{tot_p}s -> klik 'Open again ↗' untuk sisa {rem_s} detik...")
+        reopen_btn = find_clickable_by_patterns(
+            vb_page,
+            [re.compile(r"open\s+again", re.IGNORECASE), re.compile(r"open\s*\(\d+\s*s\)", re.IGNORECASE)],
+            timeout_ms=2500,
+            min_x=250.0,
+        )
+        if reopen_btn:
+            tab2 = click_and_capture_new_tab(vb_page, context, reopen_btn, timeout_ms=7000, wait_dom=False)
+            if tab2 is not None:
+                _watch_and_close(tab2, rem_s, False)
+                outcome = _check_vboost_verified(timeout_s=6.5)
 
-    if saw_crediting:
-        log("Tugas View sudah masuk tahap 'Crediting payout...' -> dianggap selesai.")
+    if outcome == "completed":
         return ("watch_completed", None)
 
-    if vb_page.locator("input[type='file']").count() > 0:
+    if outcome == "need_proof":
+        proof: Optional[Path] = None
         if not same_tab and not target_page.is_closed():
             bring_to_front(target_page)
             proof = capture_proof_screenshot(target_page, active_network, "view")
         return ("liked", proof)
 
-    # Jika masih nyangkut di 'Open (Ns) ↗' / 'Open again ↗' / 'Paused' -> simpan debug snapshot & batalkan rapi
-    if vb_page.get_by_text(re.compile(r"open\s*\(\d+\s*s\)|open\s+again|paused\s*[—\-]\s*stay", re.IGNORECASE)).first.is_visible(timeout=200):
-        cur_end, tot_end, _ = _read_vboost_timer_progress(vb_page)
-        log(f"Timer View VBoost terhenti di {cur_end}/{tot_end}s -> simpan debug & batalkan tugas...")
-        save_debug_snapshot(vb_page, f"{active_network}_watch_timer_stuck")
-        return ("unavailable", None)
-
-    return ("watch_completed", None)
+    cur_end, tot_end, _ = _read_vboost_timer_progress(vb_page)
+    log(f"Timer View VBoost terhenti di {cur_end}/{tot_end}s -> simpan debug & batalkan tugas...")
+    save_debug_snapshot(vb_page, f"{active_network}_watch_timer_stuck")
+    return ("unavailable", None)
 
 
 # ==========================================
@@ -3774,7 +3827,15 @@ def run_bot(
 
                 if action.startswith("view"):
                     watch_dur = int(action.split(":", 1)[1]) if ":" in action and action.split(":", 1)[1].isdigit() else 15
-                    status, proof_path = watch_view_task(vb_page, target_page, watch_dur, active_network)
+                    status, proof_path = watch_view_task(
+                        vb_page,
+                        target_page,
+                        watch_dur,
+                        active_network,
+                        browser=browser,
+                        context=context,
+                        keep_tabs=keep_tabs,
+                    )
                 elif platform == "yandex":
                     status, proof_path = complete_yandex_generic(target_page, action, vb_page=vb_page)
                     if status == "login_required":
